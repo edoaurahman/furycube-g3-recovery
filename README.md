@@ -1,0 +1,75 @@
+# Furycube G3 recovery: `a745:0033 Beken HID Mouse`
+
+Recovery untuk mouse **Furycube G3** (OEM Xenta, chip Beken BK3633) yang tiba-tiba mati:
+
+- LED mati, dongle 2.4G tidak tersambung, cursor tidak bergerak.
+- Saat dicolok kabel, mouse muncul sebagai `a745:0033 Beken HID Mouse`, bukan `1d57:2266 BEKEN G3`.
+- Factory reset dengan kombinasi tombol dan cabut-colok tidak menolong.
+
+Kemungkinan juga berlaku untuk mouse lain berbasis BK3633 di platform Xenta `1d57` (Attack Shark X/G series, VortexSeries, dll.), tapi belum dicoba.
+
+## Diagnosis
+
+```
+$ lsusb | grep -iE '1d57|a745'
+Bus 001 Device 023: ID a745:0033 Beken HID Mouse
+```
+
+Report descriptor-nya hanya berisi satu kanal vendor IN/OUT 64 byte, tanpa X/Y. Karena itu kernel hanya membuat `hidraw`, tanpa `event`/`mouse`.
+
+**`a745:0033` adalah bootloader USB HID bawaan chip BK3633.** Mouse tidak mati total, firmware-nya hanya tidak dijalankan. Buktinya, updater resmi Kysona M600 (`Update.exe`, chip yang sama) mengandung:
+
+```c
+hid_enumerate(0xa745, 0x33);                  // cari bootloader
+hid_write(h, {00, 01 E0 FC 01 ...}, 0x41);    // frame boot-protocol Beken
+// balasan yang diharapkan: 04 0E 05 01 E0 FC ...
+```
+
+Protokolnya sama dengan Beken UART boot protocol (`01 E0 FC <len> <cmd> ...`), hanya dibungkus HID 64 byte.
+
+## Penyebab (kasus ini)
+
+Mouse dikonfigurasi lewat feature report HID dari Linux. Write ke report `0x07` (belum terdokumentasi, isinya tebakan) membuat firmware jatuh ke bootloader setiap kali menyala.
+
+**Jangan kirim report selain `0x04 0x05 0x06 0x08 0x09`** ke mouse ini. Daftar report yang aman ada di [furycube-g3-linux-bridge](https://github.com/HeyDSN/furycube-g3-linux-bridge/blob/main/docs/PROTOCOL.md).
+
+## Recovery
+
+Colok mouse pakai kabel, lalu:
+
+```sh
+sudo python3 g3_recover.py            # deteksi otomatis /dev/hidrawN milik a745:0033
+lsusb | grep -iE '1d57|a745'          # harus kembali 1d57:2266
+```
+
+Output saat berhasil:
+
+```
+link: 04 0e 05 01 e0 fc 01 00
+crc : 04 0e 08 01 e0 fc 10 76 7e 77 2e 00
+```
+
+Setelah itu perangkat lepas dari USB lalu muncul lagi sebagai `1d57:2266 BEKEN G3` dengan input mouse normal.
+
+Script hanya mengirim dua perintah **read-only**:
+
+| cmd | frame | arti |
+|---|---|---|
+| `0x00` | `01 E0 FC 01 00` | link check, balas `04 0E 05 01 E0 FC 01 00` |
+| `0x10` | `01 E0 FC 09 10 <start u32le> <end u32le>` | CRC flash `0x0..0xFFF` |
+
+Script tidak pernah erase atau write flash. Tidak ada perintah reboot resmi yang terbukti bekerja: `0x0E A5` (Reboot di protokol UART) tidak berpengaruh. Mouse keluar dari bootloader setelah perintah CRC (penyebab pastinya belum diketahui, tapi sudah terbukti di hardware).
+
+## Yang belum diketahui / jangan dicoba
+
+- Membaca flash (`0x09` FlashRead4K) lewat HID gagal; balasannya hanya header `04 0e ff 01 e0 fc f4 07 00 09 06 ...`. Jadi backup firmware belum bisa dibuat.
+- Erase/write (`0x0A`, `0x0B`, `0x06`, `0x07` di boot protocol) **jangan** dicoba tanpa file firmware G3 asli. Firmware G3 tidak dipublikasikan dan tidak ada di installer FURYCUBE HUB.
+- Kalau `g3_recover.py` tidak berhasil, hubungi support Furycube dan sebutkan "bootloader `a745:0033`".
+
+## Referensi
+
+- Kysona M600 / Attack Shark X3 upgrade tool (BK3633, `a745:0033`): <https://github.com/SLAzurin/attack-shark-x3-fix>
+- Beken boot protocol: <https://github.com/OpenBekenIOT/hid_download_py/blob/master/bkutils/boot_protocol.py>
+- Protokol konfigurasi G3: <https://github.com/HeyDSN/furycube-g3-linux-bridge/blob/main/docs/PROTOCOL.md>
+
+Tidak berafiliasi dengan Furycube atau Beken. Gunakan dengan risiko sendiri.
